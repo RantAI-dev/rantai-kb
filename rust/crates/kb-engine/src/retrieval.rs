@@ -1358,6 +1358,11 @@ async fn execute_pipeline_with_plan(
             let candidates: Vec<RerankCandidate> = to_rerank
                 .iter()
                 .map(|h| {
+                    // The char budget bounds the *content*; a contextual
+                    // header (≤ ~160 chars, written at ingest) rides on top
+                    // of it. Cutting the header to honour the budget would
+                    // defeat its purpose — the header is exactly what tells
+                    // two otherwise-identical textbook passages apart.
                     let text = if opts.rerank_char_budget > 0
                         && h.chunk.content.len() > opts.rerank_char_budget
                     {
@@ -1374,9 +1379,20 @@ async fn execute_pipeline_with_plan(
                     } else {
                         &h.chunk.content
                     };
+                    let text = match h
+                        .chunk
+                        .metadata
+                        .contextual_prefix
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                    {
+                        Some(prefix) => format!("{prefix}\n\n{text}"),
+                        None => text.to_string(),
+                    };
                     RerankCandidate {
                         id: h.chunk.id.clone(),
-                        text: text.to_string(),
+                        text,
                         original_rank: h.rank,
                         original_score: h.similarity,
                     }
