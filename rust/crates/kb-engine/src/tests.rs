@@ -668,15 +668,21 @@ mod pipeline_tests {
     }
 
     #[tokio::test]
-    async fn figures_out_of_ranking_leave_the_top_slot_to_text_and_still_attach() {
+    async fn figures_out_of_ranking_leave_the_top_slot_to_text_and_attach_the_querys_figure() {
         let chunks = ranked_and_attached(false).await;
         assert_eq!(
             chunks.first().map(|c| c.0.as_str()),
             Some("c1"),
             "{chunks:?}"
         );
-        assert!(chunks.iter().all(|c| c.0 != "fig_ranked"), "{chunks:?}");
-        assert!(chunks.iter().any(|c| c.0 == "fig_attached"), "{chunks:?}");
+        // The figure the query ranked is the one attached (limit 1), ahead of
+        // the figure arm's document-level pick.
+        let figures: Vec<&str> = chunks
+            .iter()
+            .filter(|c| c.1 == ChunkType::Figure)
+            .map(|c| c.0.as_str())
+            .collect();
+        assert_eq!(figures, vec!["fig_ranked"], "{chunks:?}");
     }
 
     #[tokio::test]
