@@ -135,18 +135,21 @@ pub fn heading_nodes(pages: &[String]) -> Vec<OutlineNode> {
     let furniture = furniture_keys(pages);
     // A book with two or more chapter headings is structured by them; its
     // bare "3. Mistar" lines are list items and exercises, not chapters.
+    // Counted by chapter number, not by line: a running header "Tema 6:
+    // Panas dan Perpindahannya 13" changes its page number on every page, and
+    // a one-tema book is not a chaptered one.
     let chaptered = pages
         .iter()
         .filter(|text| !is_toc_page(text))
         .flat_map(|text| text.lines())
         .map(plain_line)
-        .filter(|line| chapter_parts(line.trim()).is_some())
-        .map(|line| dedupe_key(&line))
+        .filter_map(|line| chapter_number(line.trim()))
         .collect::<HashSet<_>>()
         .len()
         >= 2;
     let mut nodes: Vec<OutlineNode> = Vec::new();
     let mut seen: HashSet<(String, u32)> = HashSet::new();
+    let mut chapter_lines: Vec<ChapterLine> = Vec::new();
     for (page_index, text) in pages.iter().enumerate() {
         if is_toc_page(text) {
             continue;
@@ -174,15 +177,34 @@ pub fn heading_nodes(pages: &[String]) -> Vec<OutlineNode> {
                 continue;
             }
             let (title, level) = heading_of(candidate, &lines, index);
-            let Some(title) = title else {
+            let Some(mut title) = title else {
                 continue;
             };
+            if is_chapter {
+                // "Subtema 1: Suhu dan Kalor 13" on every page is one subtema.
+                title = strip_running_page_number(&title, &furniture);
+            }
             let Some(level) = level else {
                 continue;
             };
             // Drop a heading that is really a sentence or a figure caption.
             let words = title.split_whitespace().count();
-            if words > 16 || title.ends_with('.') {
+            // "Bab 5 terdiri atas empat subbab, yaitu:" introduces a list.
+            if words > 16 || title.ends_with('.') || title.ends_with(':') {
+                continue;
+            }
+            // A heading opens with a capital or a number; "bab. Refleksi ini
+            // berfungsi" is the tail of a wrapped sentence.
+            if title.chars().next().is_some_and(char::is_lowercase) {
+                continue;
+            }
+            if chaptered && let Some((word, number)) = chapter_number(candidate) {
+                chapter_lines.push(ChapterLine {
+                    word,
+                    number,
+                    title: title.clone(),
+                    page: u32::try_from(page_index).unwrap_or(u32::MAX),
+                });
                 continue;
             }
             let key = (dedupe_key(&title), level);
@@ -197,7 +219,314 @@ pub fn heading_nodes(pages: &[String]) -> Vec<OutlineNode> {
             });
         }
     }
+    // Numbered lines that start again from 1 time after time are lists and
+    // exercises ("1. Al-Karim", "1. Wearpack"), not the book's chapters.
+    let restarts = nodes
+        .iter()
+        .filter(|node| node.level == 1 && top_number(&node.title) == Some(1))
+        .count();
+    if restarts >= 3 {
+        nodes.retain(|node| node.level != 1 || top_number(&node.title).is_none());
+    }
+    if chaptered {
+        nodes.extend(consolidate_chapters(chapter_lines));
+        // Stable: on a chapter's opening page the chapter comes before the
+        // sections printed under it.
+        nodes.sort_by_key(|node| (node.start_page, node.level));
+    }
     nodes
+}
+
+/// The number of a top-level numbered heading ("3. Mistar" -> 3).
+fn top_number(title: &str) -> Option<u32> {
+    top_numbered_body(title)?;
+    title
+        .split_whitespace()
+        .next()?
+        .trim_end_matches('.')
+        .parse()
+        .ok()
+}
+
+/// "Source: www.example.com", "Sumber: Dok. Kemendikbud": the credit under
+/// a picture.
+fn is_picture_credit(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    ["source:", "sumber:", "sumber gambar", "foto:"]
+        .iter()
+        .any(|word| lower.starts_with(word))
+}
+
+/// One chapter-word line seen by the heading scan.
+struct ChapterLine {
+    word: &'static str,
+    number: u32,
+    title: String,
+    page: u32,
+}
+
+/// The chapters of a chaptered book from every chapter-word line in it.
+///
+/// Schoolbooks print the chapter as a running header on every page ("Bab 1 |
+/// Mengubah Bentuk Energi 13"), list several chapters on a concept map or an
+/// overview page, and use a second chapter word for exercises ("Part 1 Read the
+/// following text"). So, per chapter:
+///
+/// - only the book's own chapter word counts: the one with the most numbers;
+/// - a page naming two or more chapters is a listing, not where one starts;
+/// - the chapter starts on the first other page that names it;
+/// - its title is the form printed most often (a running header is complete
+///   where an opening page may break the title over two lines);
+/// - a chapter that comes out of order ("Bab 5" on page 11 before "Bab 1" on
+///   page 20) is a reference, not a start, and is dropped.
+fn consolidate_chapters(lines: Vec<ChapterLine>) -> Vec<OutlineNode> {
+    use std::collections::HashMap;
+    let mut numbers_of: HashMap<&'static str, HashSet<u32>> = HashMap::new();
+    for line in &lines {
+        numbers_of.entry(line.word).or_default().insert(line.number);
+    }
+    let Some(word) = numbers_of
+        .iter()
+        .max_by_key(|(word, numbers)| (numbers.len(), std::cmp::Reverse(**word)))
+        .map(|(word, _)| *word)
+    else {
+        return Vec::new();
+    };
+    let lines: Vec<ChapterLine> = lines.into_iter().filter(|l| l.word == word).collect();
+    // A title body printed under two or more chapter numbers ("Bab I
+    // Fenomena", "Bab 9 - Buku Siswa", the book's own name in a footer) is a
+    // recurring rubric, not a chapter's name.
+    let mut numbers_of_body: HashMap<String, HashSet<u32>> = HashMap::new();
+    for line in &lines {
+        let body = chapter_body(&line.title);
+        if !body.is_empty() {
+            numbers_of_body.entry(body).or_default().insert(line.number);
+        }
+    }
+    let rubric = |line: &ChapterLine| {
+        numbers_of_body
+            .get(&chapter_body(&line.title))
+            .is_some_and(|numbers| numbers.len() >= 2)
+    };
+    // The rubric line still marks where its chapter is; it just does not
+    // name it. Keep it, titled by the chapter word and number alone, so the
+    // contents page or another printing can name the chapter.
+    let lines: Vec<ChapterLine> = lines
+        .into_iter()
+        .map(|mut line| {
+            if rubric(&line) {
+                line.title = bare_chapter(&line.title);
+            }
+            line
+        })
+        .collect();
+    let mut on_page: HashMap<u32, HashSet<u32>> = HashMap::new();
+    for line in &lines {
+        on_page.entry(line.page).or_default().insert(line.number);
+    }
+    let mut pages_of: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut titles: HashMap<u32, Vec<(String, u32)>> = HashMap::new();
+    for line in &lines {
+        titles
+            .entry(line.number)
+            .or_default()
+            .push((line.title.clone(), line.page));
+        if on_page.get(&line.page).is_some_and(|n| n.len() >= 2) {
+            continue;
+        }
+        pages_of.entry(line.number).or_default().push(line.page);
+    }
+    let start: HashMap<u32, u32> = pages_of
+        .into_iter()
+        .map(|(number, pages)| (number, chapter_start(pages)))
+        .collect();
+    let mut chapters: Vec<(u32, u32, String)> = start
+        .into_iter()
+        .map(|(number, page)| (page, number, best_title(&titles[&number])))
+        .collect();
+    chapters.sort_unstable();
+    keep_in_order(chapters)
+        .into_iter()
+        .map(|(page, _, title)| OutlineNode {
+            title,
+            level: 1,
+            start_page: page,
+            end_page: page,
+        })
+        .collect()
+}
+
+/// Where a chapter starts, from the pages that name it: the first page of the
+/// longest run of them, pages at most [`CHAPTER_GAP`] apart. A running header
+/// names the chapter on every page or every other page, so its run is the
+/// chapter; a lone mention on an overview page before it is not the start.
+fn chapter_start(mut pages: Vec<u32>) -> u32 {
+    pages.sort_unstable();
+    pages.dedup();
+    let mut best = (0usize, pages.first().copied().unwrap_or(0));
+    let mut run = (0usize, pages.first().copied().unwrap_or(0));
+    let mut last: Option<u32> = None;
+    for page in pages {
+        if last.is_some_and(|last| page - last <= CHAPTER_GAP) {
+            run.0 += 1;
+        } else {
+            run = (1, page);
+        }
+        if run.0 > best.0 {
+            best = run;
+        }
+        last = Some(page);
+    }
+    best.1
+}
+
+/// Pages between two mentions of a chapter that still belong to one run.
+const CHAPTER_GAP: u32 = 4;
+
+/// The form of a chapter title printed most often; the earliest on a tie. A
+/// form with nothing after the chapter number loses to one that names it.
+fn best_title(forms: &[(String, u32)]) -> String {
+    use std::collections::HashMap;
+    let mut count: HashMap<String, (usize, u32, &str)> = HashMap::new();
+    for (title, page) in forms {
+        let entry = count
+            .entry(dedupe_key(title))
+            .or_insert((0, *page, title.as_str()));
+        entry.0 += 1;
+        entry.1 = entry.1.min(*page);
+    }
+    count
+        .into_values()
+        .max_by_key(|(n, page, title)| {
+            let named = chapter_parts(title).is_some_and(|rest| !rest.trim().is_empty());
+            (named, *n, std::cmp::Reverse(*page))
+        })
+        .map(|(_, _, title)| title.to_string())
+        .unwrap_or_default()
+}
+
+/// The longest run of chapters whose numbers rise with the page, by
+/// patience sorting: a chapter number out of that order is a cross-reference.
+fn keep_in_order(chapters: Vec<(u32, u32, String)>) -> Vec<(u32, u32, String)> {
+    let n = chapters.len();
+    let mut best = vec![1usize; n];
+    let mut previous = vec![usize::MAX; n];
+    for i in 0..n {
+        for j in 0..i {
+            if chapters[j].1 < chapters[i].1 && best[j] + 1 > best[i] {
+                best[i] = best[j] + 1;
+                previous[i] = j;
+            }
+        }
+    }
+    let Some(mut at) = (0..n).max_by_key(|&i| (best[i], std::cmp::Reverse(i))) else {
+        return Vec::new();
+    };
+    let mut keep = vec![false; n];
+    loop {
+        keep[at] = true;
+        if previous[at] == usize::MAX {
+            break;
+        }
+        at = previous[at];
+    }
+    chapters
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(chapter, kept)| kept.then_some(chapter))
+        .collect()
+}
+
+/// The chapter word and its number ("Bab 3", "BAB IV", "Unit 2"), when the
+/// line opens with one.
+fn chapter_number(candidate: &str) -> Option<(&'static str, u32)> {
+    chapter_parts(candidate)?;
+    let lower = candidate.to_lowercase();
+    let word = CHAPTER_WORDS
+        .iter()
+        .copied()
+        .find(|word| lower.starts_with(word) && boundary_at(&lower, word.len()))?;
+    let rest = lower[word.len()..].trim_start();
+    let token: String = rest
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    if let Ok(number) = token.parse::<u32>() {
+        return Some((word, number));
+    }
+    roman_value(&token).map(|number| (word, number))
+}
+
+/// A chapter title without its chapter word and number, for comparing
+/// titles across chapters, digits dropped as in a running footer:
+/// "Bab 2 - Buku Siswa 37" -> "buku siswa".
+fn chapter_body(title: &str) -> String {
+    furniture_key(&chapter_parts(title).unwrap_or_default())
+}
+
+/// A chapter title cut to its chapter word and number: "Bab 3 Tujuan
+/// Pembelajaran" -> "Bab 3".
+fn bare_chapter(title: &str) -> String {
+    title
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The value of a roman numeral up to 3999, or `None`.
+fn roman_value(token: &str) -> Option<u32> {
+    if token.is_empty() || token.len() > 6 {
+        return None;
+    }
+    let digit = |c: char| match c {
+        'i' => Some(1),
+        'v' => Some(5),
+        'x' => Some(10),
+        'l' => Some(50),
+        'c' => Some(100),
+        'd' => Some(500),
+        'm' => Some(1000),
+        _ => None,
+    };
+    let values: Option<Vec<u32>> = token.chars().map(digit).collect();
+    let values = values?;
+    let mut total = 0;
+    for (i, value) in values.iter().enumerate() {
+        if values.get(i + 1).is_some_and(|next| next > value) {
+            total -= *value as i64;
+        } else {
+            total += *value as i64;
+        }
+    }
+    u32::try_from(total).ok().filter(|v| *v > 0)
+}
+
+/// A running header carries the page number at its end ("Bab 1 | Mengubah
+/// Bentuk Energi 13"): drop it, when the line recurs as page furniture.
+fn strip_running_page_number(title: &str, furniture: &HashSet<String>) -> String {
+    if !furniture.contains(&furniture_key(title)) {
+        return title.to_string();
+    }
+    let trimmed = title.trim_end();
+    let without = trimmed.trim_end_matches(|c: char| c.is_ascii_digit());
+    if without.len() == trimmed.len() || !without.ends_with(' ') {
+        return title.to_string();
+    }
+    let stripped = without
+        .trim_end()
+        .trim_end_matches(['|', '-', '–'])
+        .trim_end()
+        .to_string();
+    // "Pelajaran 1" printed on many pages is the chapter's own number, not a
+    // page number: keep a strip only when the chapter number survives it.
+    if chapter_number(title).is_some() && chapter_number(&stripped) != chapter_number(title) {
+        return title.to_string();
+    }
+    if subtema_parts(title).is_some() && subtema_parts(&stripped).is_none() {
+        return title.to_string();
+    }
+    stripped
 }
 
 /// A line without the markup an OCR model writes around headings: leading
@@ -473,10 +802,13 @@ fn heading_of(candidate: &str, lines: &[&str], index: usize) -> (Option<String>,
     }
     if let Some(chapter) = chapter_parts(candidate) {
         let mut title = clean_title(candidate);
-        // A bare "Chapter 3" often has its title on the next line.
+        // A bare "Chapter 3" often has its title on the next line, but not
+        // when that line credits the opening picture ("Source: www...").
         if chapter.is_empty()
             && let Some(following) = lines.get(index + 1).map(|line| line.trim())
             && !following.is_empty()
+            && !is_picture_credit(following)
+            && !following.ends_with([':', '!', '?'])
             && following.chars().count() < 80
             && following.chars().next().is_some_and(char::is_uppercase)
         {
@@ -629,6 +961,11 @@ fn dotted_number(candidate: &str) -> Option<String> {
     {
         return None;
     }
+    // "2.900 kilometer" is a number with an Indonesian thousands separator,
+    // not section 2.900: section numbers past the first part are short.
+    if parts[1..].iter().any(|part| part.len() > 2) {
+        return None;
+    }
     // A dotted heading must have a title after the number.
     let rest = stripped[first.len()..].trim();
     if rest.is_empty() {
@@ -765,31 +1102,104 @@ pub fn extract_outline(pdfium: &Pdfium, pdf_bytes: &[u8], pages: &[String]) -> O
     };
     let page_count = u32::try_from(document.pages().len()).unwrap_or(0);
     let bookmarks = bookmark_nodes(&document);
-    if !bookmarks.is_empty() {
+    if bookmarks_usable(&bookmarks) {
         return Outline {
             document_title: None,
             method: OutlineMethod::Bookmarks,
             nodes: finish_nodes(bookmarks, page_count),
         };
     }
-    let contents = contents_nodes(pages);
-    if !contents.is_empty() {
-        return Outline {
-            document_title: None,
-            method: OutlineMethod::Contents,
-            nodes: finish_nodes(contents, page_count),
-        };
-    }
-    let headings = heading_nodes(pages);
-    if headings.is_empty() {
+    let (method, nodes) = text_outline(pages);
+    if nodes.is_empty() {
         Outline::empty(OutlineMethod::None)
     } else {
         Outline {
             document_title: None,
-            method: OutlineMethod::Headings,
-            nodes: finish_nodes(headings, page_count),
+            method,
+            nodes: finish_nodes(nodes, page_count),
         }
     }
+}
+
+/// The outline read from the page texts: the book's contents page, or its
+/// headings when they find more chapters than the contents page lists (a
+/// contents page whose first entries have no number, or that OCR broke, gives
+/// only the chapters after the break).
+#[must_use]
+pub fn text_outline(pages: &[String]) -> (OutlineMethod, Vec<OutlineNode>) {
+    let contents = contents_nodes(pages);
+    let headings = heading_nodes(pages);
+    let chapters = |nodes: &[OutlineNode]| {
+        nodes
+            .iter()
+            .filter(|node| node.level == 1 && kb_core::tree::is_chapter_node(&node.title))
+            .count()
+    };
+    let listed = contents.iter().filter(|node| node.level == 1).count();
+    if !contents.is_empty() && listed >= chapters(&headings) {
+        return (OutlineMethod::Contents, contents);
+    }
+    if headings.is_empty() {
+        return (OutlineMethod::None, Vec::new());
+    }
+    (
+        OutlineMethod::Headings,
+        name_bare_chapters(headings, &contents),
+    )
+}
+
+/// A chapter the headings know only as "Bab III" takes its name from the
+/// contents page, where one exists.
+fn name_bare_chapters(headings: Vec<OutlineNode>, contents: &[OutlineNode]) -> Vec<OutlineNode> {
+    let named: std::collections::HashMap<u32, String> = contents
+        .iter()
+        .filter(|node| node.level == 1)
+        .filter_map(|node| chapter_number(&node.title).map(|(_, n)| (n, node.title.clone())))
+        .collect();
+    headings
+        .into_iter()
+        .map(|mut node| {
+            if node.level == 1
+                && chapter_parts(&node.title).is_some_and(|rest| rest.trim().is_empty())
+                && let Some((_, number)) = chapter_number(&node.title)
+                && let Some(title) = named.get(&number)
+            {
+                node.title.clone_from(title);
+            }
+            node
+        })
+        .collect()
+}
+
+/// False for bookmarks that are not the book's outline. Some PDF exports
+/// bookmark every page under its running header ("Bab 1 - Proses Bisnis" ten
+/// times over), or point every figure and table caption at the first page;
+/// the contents page or the headings are then the better outline.
+#[must_use]
+pub fn bookmarks_usable(nodes: &[OutlineNode]) -> bool {
+    if nodes.is_empty() {
+        return false;
+    }
+    let total = nodes.len();
+    let distinct = nodes
+        .iter()
+        .map(|node| (dedupe_key(&node.title), node.level))
+        .collect::<HashSet<_>>()
+        .len();
+    let on_first_page = nodes.iter().filter(|node| node.start_page == 0).count();
+    let captions = nodes
+        .iter()
+        .filter(|node| {
+            let lower = node.title.trim_start().to_lowercase();
+            ["gambar ", "tabel ", "figure ", "table "]
+                .iter()
+                .any(|word| lower.starts_with(word))
+        })
+        .count();
+    // Repeats, captions or a dump on page one: a few are an export's quirks,
+    // a quarter of the bookmarks is not an outline.
+    let noisy = |n: usize| n * 4 > total;
+    !(noisy(total - distinct) || noisy(captions) || (total > 3 && noisy(on_first_page)))
 }
 
 #[cfg(test)]
@@ -1341,5 +1751,183 @@ mod bench {
             outline.method,
             outline.nodes.len()
         );
+    }
+
+    fn book(pages: &[&str]) -> Vec<String> {
+        pages.iter().map(|page| (*page).to_string()).collect()
+    }
+
+    fn chapters(nodes: &[OutlineNode]) -> Vec<(String, u32)> {
+        nodes
+            .iter()
+            .filter(|node| node.level == 1)
+            .map(|node| (node.title.clone(), node.start_page))
+            .collect()
+    }
+
+    /// Chapter openers, then a running header with the page number on every
+    /// later page of the chapter.
+    fn running_header_book() -> Vec<String> {
+        let mut pages = vec!["Kata Pengantar\nBuku ini disusun untuk siswa.".to_string()];
+        for (number, name) in [(1, "Mengubah Bentuk Energi"), (2, "Gaya di Sekitar Kita")] {
+            pages.push(format!(
+                "Bab {number}\n{name}\nTujuan pembelajaran bab ini adalah memahami."
+            ));
+            for printed in 0..5 {
+                pages.push(format!(
+                    "Bab {number} | {name} {}\nIsi materi pada halaman ini panjang sekali.",
+                    10 * number + printed
+                ));
+            }
+        }
+        pages
+    }
+
+    #[test]
+    fn a_running_header_is_one_chapter_without_its_page_number() {
+        let nodes = heading_nodes(&running_header_book());
+        assert_eq!(
+            chapters(&nodes),
+            vec![
+                ("Bab 1 | Mengubah Bentuk Energi".to_string(), 1),
+                ("Bab 2 | Gaya di Sekitar Kita".to_string(), 7),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_overview_page_naming_several_chapters_is_not_where_they_start() {
+        let mut pages = running_header_book();
+        pages.insert(1, "Peta Konsep\nBab 1 Energi\nBab 2 Gaya".to_string());
+        let nodes = heading_nodes(&pages);
+        let starts: Vec<u32> = chapters(&nodes).iter().map(|(_, page)| *page).collect();
+        assert_eq!(starts, vec![2, 8]);
+    }
+
+    #[test]
+    fn a_chapter_mentioned_before_the_first_one_is_a_reference() {
+        let mut pages = running_header_book();
+        pages.insert(
+            1,
+            "Pengantar\nBab 5\nakan membahas hal lain nanti".to_string(),
+        );
+        let nodes = heading_nodes(&pages);
+        let titles: Vec<String> = chapters(&nodes).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(titles.len(), 2, "{titles:?}");
+        assert!(titles.iter().all(|t| !t.starts_with("Bab 5")));
+    }
+
+    #[test]
+    fn a_rubric_under_every_chapter_number_does_not_name_a_chapter() {
+        let mut pages = Vec::new();
+        for number in 1..=3 {
+            pages.push(format!("Bab {number}\nTujuan Pembelajaran\nSetelah mempelajari bab ini kalian dapat menjelaskan."));
+            pages.push("Isi materi yang panjang.".to_string());
+        }
+        let nodes = heading_nodes(&book(&pages.iter().map(String::as_str).collect::<Vec<_>>()));
+        let titles: Vec<String> = chapters(&nodes).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(titles, vec!["Bab 1", "Bab 2", "Bab 3"]);
+    }
+
+    #[test]
+    fn a_thousands_separator_is_not_a_section_number() {
+        assert_eq!(dotted_number("2.900 kilometer. Peningkatan tekanan"), None);
+        assert_eq!(
+            dotted_number("4.2 Leave entitlement"),
+            Some("4.2".to_string())
+        );
+    }
+
+    #[test]
+    fn numbered_lists_that_restart_are_not_chapters() {
+        let pages = book(&[
+            "1. Al-Karim\nAllah Maha Mulia dan memberi tanpa diminta oleh hamba.",
+            "1. Wearpack\nPakaian kerja yang menutup seluruh badan pekerja.",
+            "1. Doa\nKegiatan dimulai dengan doa bersama di kelas pagi.",
+        ]);
+        assert!(heading_nodes(&pages).iter().all(|node| node.level != 1));
+    }
+
+    #[test]
+    fn a_line_that_introduces_a_list_is_not_a_chapter() {
+        let pages = book(&[
+            "Bab 5 terdiri atas empat subbab, yaitu:\nA. Satu",
+            "Bab 1\nSource: www.example.com\nIsi bab pertama.",
+        ]);
+        let titles: Vec<String> = heading_nodes(&pages)
+            .into_iter()
+            .filter(|node| node.level == 1)
+            .map(|node| node.title)
+            .collect();
+        assert!(
+            titles
+                .iter()
+                .all(|t| !t.contains("yaitu") && !t.contains("Source")),
+            "{titles:?}"
+        );
+    }
+
+    #[test]
+    fn bookmarks_on_every_page_or_on_page_one_are_not_an_outline() {
+        let node = |title: &str, page: u32| OutlineNode {
+            title: title.to_string(),
+            level: 1,
+            start_page: page,
+            end_page: page,
+        };
+        let real = vec![
+            node("Bab 1 Vektor", 4),
+            node("Bab 2 Gaya", 30),
+            node("Bab 3 Usaha", 60),
+        ];
+        assert!(bookmarks_usable(&real));
+        let per_page: Vec<OutlineNode> = (4..12)
+            .map(|page| node("Bab 1 - Proses Bisnis", page))
+            .collect();
+        assert!(!bookmarks_usable(&per_page));
+        let captions = vec![
+            node("Tabel 1.1 Contoh", 0),
+            node("Tabel 3.1 Dokumen", 0),
+            node("Kata Pengantar", 0),
+            node("Bab 1 Logistik", 12),
+        ];
+        assert!(!bookmarks_usable(&captions));
+        assert!(!bookmarks_usable(&[]));
+    }
+
+    #[test]
+    fn a_bare_chapter_takes_its_name_from_the_contents_page() {
+        let node = |title: &str, page: u32| OutlineNode {
+            title: title.to_string(),
+            level: 1,
+            start_page: page,
+            end_page: page,
+        };
+        let headings = vec![
+            node("Bab I", 8),
+            node("Bab II Perilaku", 38),
+            node("Bab III", 59),
+        ];
+        let contents = vec![
+            node("Bab I Pembinaan Diri", 12),
+            node("Bab II Perilaku Bakti", 42),
+        ];
+        let named = name_bare_chapters(headings, &contents);
+        let titles: Vec<&str> = named.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["Bab I Pembinaan Diri", "Bab II Perilaku", "Bab III"]
+        );
+        // The headings keep their pages: the contents only lends a name.
+        assert_eq!(named[0].start_page, 8);
+    }
+
+    #[test]
+    fn roman_numerals_are_read() {
+        assert_eq!(roman_value("iv"), Some(4));
+        assert_eq!(roman_value("xii"), Some(12));
+        assert_eq!(roman_value("abc"), None);
+        assert_eq!(chapter_number("BAB IV Ajaran"), Some(("bab", 4)));
+        assert_eq!(chapter_number("Unit 2 | Social Media"), Some(("unit", 2)));
     }
 }
