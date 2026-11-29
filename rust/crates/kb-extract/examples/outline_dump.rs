@@ -10,17 +10,8 @@ fn main() {
         .expect("usage: outline_dump <pages.json>");
     let pages: Vec<String> =
         serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("json");
-    let contents = kb_extract::outline::contents_nodes(&pages);
-    let method = if contents.is_empty() {
-        "headings"
-    } else {
-        "contents"
-    };
-    let nodes = if contents.is_empty() {
-        kb_extract::outline::heading_nodes(&pages)
-    } else {
-        contents
-    };
+    let (method, nodes) = kb_extract::outline::text_outline(&pages);
+    let method = method.as_str();
     println!("method {method}");
     let level1 = nodes.iter().filter(|n| n.level == 1).count();
     println!(
