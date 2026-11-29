@@ -619,6 +619,82 @@ mod pipeline_tests {
         assert!(outcome.chunks.iter().all(|h| h.chunk.id.0 != "c_b"));
     }
 
+    async fn ranked_and_attached(figures_in_ranking: bool) -> Vec<(String, ChunkType)> {
+        let (doc_store, chunk_store, embedder, reranker) = setup();
+        let scope = make_fake_scope(
+            TenantId::new_unchecked("t1"),
+            vec![DocumentId::new_unchecked("d1")],
+        );
+        // A figure description outscores the answering passage in the text arm.
+        let mut ranked_figure =
+            make_fake_hit("fig_ranked", "d1", "Title", "[Gambar] Termometer", 1, 0.95);
+        ranked_figure.chunk.chunk_type = ChunkType::Figure;
+        chunk_store.vector_hits.write().unwrap().push(ranked_figure);
+        chunk_store.vector_hits.write().unwrap().push(make_fake_hit(
+            "c1",
+            "d1",
+            "Title",
+            "Suhu adalah ...",
+            0,
+            0.9,
+        ));
+        let mut attached = make_fake_hit("fig_attached", "d1", "Title", "[Gambar] Skala", 2, 0.5);
+        attached.chunk.chunk_type = ChunkType::Figure;
+        chunk_store.figure_hits.write().unwrap().push(attached);
+        let opts = RetrievalOptions {
+            max_chunks: 1,
+            figure_limit: 1,
+            figures_in_ranking,
+            ..Default::default()
+        };
+        let outcome = execute_pipeline(
+            &(doc_store as Arc<_>),
+            &(chunk_store as Arc<_>),
+            &(embedder as Arc<_>),
+            &(reranker as Arc<_>),
+            &noop_expander(),
+            &scope,
+            "apa itu suhu",
+            &opts,
+            &SystemClock,
+        )
+        .await
+        .unwrap();
+        outcome
+            .chunks
+            .iter()
+            .map(|h| (h.chunk.id.0.clone(), h.chunk.chunk_type))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn figures_out_of_ranking_leave_the_top_slot_to_text_and_attach_the_querys_figure() {
+        let chunks = ranked_and_attached(false).await;
+        assert_eq!(
+            chunks.first().map(|c| c.0.as_str()),
+            Some("c1"),
+            "{chunks:?}"
+        );
+        // The figure the query ranked is the one attached (limit 1), ahead of
+        // the figure arm's document-level pick.
+        let figures: Vec<&str> = chunks
+            .iter()
+            .filter(|c| c.1 == ChunkType::Figure)
+            .map(|c| c.0.as_str())
+            .collect();
+        assert_eq!(figures, vec!["fig_ranked"], "{chunks:?}");
+    }
+
+    #[tokio::test]
+    async fn by_default_a_figure_still_competes_for_the_top_slot() {
+        let chunks = ranked_and_attached(true).await;
+        assert_eq!(
+            chunks.first().map(|c| c.0.as_str()),
+            Some("fig_ranked"),
+            "{chunks:?}"
+        );
+    }
+
     #[tokio::test]
     async fn retrieval_applies_figure_gate_veto() {
         let (doc_store, chunk_store, embedder, reranker) = setup();

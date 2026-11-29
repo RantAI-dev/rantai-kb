@@ -817,6 +817,7 @@ impl Config {
         // cap larger than any answer.
         let max_per_document = int_var(&lookup, "KB_MAX_PER_DOCUMENT", 0u32)?.min(50);
         let figure_limit = int_var(&lookup, "KB_FIGURE_MAX_PER_ANSWER", 3)?;
+        let figures_in_ranking = bool_flag(&lookup, "KB_FIGURES_IN_RANKING", true);
         let query_expansion_enabled = bool_flag(&lookup, "KB_QUERY_EXPANSION_ENABLED", false);
         let query_expansion_model = lookup("KB_QUERY_EXPANSION_MODEL")
             .filter(|s| !s.trim().is_empty())
@@ -918,6 +919,7 @@ impl Config {
             min_score,
             neighbour_window,
             figure_limit,
+            figures_in_ranking,
             expansion_enabled: query_expansion_enabled,
             expansion_paraphrases: query_expansion_paraphrases,
             hybrid_bm25_enabled,

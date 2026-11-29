@@ -74,6 +74,12 @@ pub struct RetrievalOptions {
     pub max_per_document: u32,
     pub neighbour_window: u32,
     pub figure_limit: u32,
+    /// Whether figure chunks compete with text in the ranked list
+    /// (`KB_FIGURES_IN_RANKING`, default on). Off, they leave the candidates
+    /// before the rerank and reach an answer only through the figure arm
+    /// (step 8, up to `figure_limit`), so a picture's description never takes
+    /// a top slot from the passage that answers the question.
+    pub figures_in_ranking: bool,
     /// Whether to ask the expander for paraphrases.
     pub expansion_enabled: bool,
     /// Paraphrases kept besides the original query.
@@ -161,6 +167,7 @@ impl Default for RetrievalOptions {
             max_per_document: 0,
             neighbour_window: 0,
             figure_limit: 0,
+            figures_in_ranking: true,
             expansion_enabled: false,
             expansion_paraphrases: 3,
             hybrid_bm25_enabled: true,
@@ -1443,6 +1450,26 @@ async fn execute_pipeline_with_plan(
     enrich_titles_cached(doc_store, scope.tenant(), &mut hits, &mut meta_cache).await;
     timings.enrich_ms = enrich_sw.elapsed_ms();
 
+    // 4d. Figures out of the ranking (`KB_FIGURES_IN_RANKING=false`). On a
+    // textbook corpus whose every figure is described, the descriptions took
+    // top-5 slots from the answering passage: the gold page fell from 51.7% to
+    // 47.6% in the top 5 on a 290-question set. Dropping them here (before the
+    // rerank, so its budget goes to text) and attaching figures in step 8 gave
+    // 50.3%, level with the text-only index.
+    //
+    // The figures taken out keep their fused order, the query's own ranking of
+    // them, and step 8 attaches the best of them first: dropping them outright
+    // left only the figure arm's document-level pick, which on eight visual
+    // questions returned the figure the question described 0 times out of 8.
+    let mut ranked_figures: Vec<SearchHit> = Vec::new();
+    if !opts.figures_in_ranking {
+        let (figures, text): (Vec<SearchHit>, Vec<SearchHit>) = hits
+            .into_iter()
+            .partition(|hit| hit.chunk.chunk_type == kb_ports::ChunkType::Figure);
+        hits = text;
+        ranked_figures = figures;
+    }
+
     // 5. Optional rerank, whenever there are at least two candidates to order.
     //
     // Bun (and this engine before 2026-10-23) reranked only when the pool held
@@ -1988,6 +2015,18 @@ async fn execute_pipeline_with_plan(
                     .into_iter()
                     .map(|c| candidate_to_hit_from(c, ProvenanceArm::Figure))
                     .collect();
+                if !opts.figures_in_ranking {
+                    // The query's best figures first, then the figure arm's
+                    // pick, without duplicates, up to the per-answer limit.
+                    let limit = usize::try_from(opts.figure_limit).unwrap_or(usize::MAX);
+                    let mut seen: HashSet<ChunkId> = HashSet::new();
+                    figures = std::mem::take(&mut ranked_figures)
+                        .into_iter()
+                        .chain(figures)
+                        .filter(|f| seen.insert(f.chunk.id.clone()))
+                        .take(limit)
+                        .collect();
+                }
                 scope_verify_dropped += retain_verified(&mut figures, &verified);
                 if let Some(gate) = &opts.figure_gate {
                     if !figures.is_empty() {
