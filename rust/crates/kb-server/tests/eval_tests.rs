@@ -44,6 +44,7 @@ fn engine_settings() -> EngineSettings {
         min_score: None,
         neighbour_window: 1,
         figure_limit: 3,
+        figures_in_ranking: true,
         expansion_enabled: false,
         expansion_paraphrases: 3,
         hybrid_bm25_enabled: false,
