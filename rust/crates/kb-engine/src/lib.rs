@@ -157,6 +157,9 @@ pub struct EngineSettings {
     pub neighbour_window: u32,
     /// Figures kept per answer (`KB_FIGURE_MAX_PER_ANSWER`).
     pub figure_limit: u32,
+    /// Whether figure chunks compete with text in the ranking
+    /// (`KB_FIGURES_IN_RANKING`, default on).
+    pub figures_in_ranking: bool,
     /// Query expansion on/off (`KB_QUERY_EXPANSION_ENABLED`).
     pub expansion_enabled: bool,
     /// Paraphrases requested (`KB_QUERY_EXPANSION_PARAPHRASES`).
@@ -193,6 +196,7 @@ impl Default for EngineSettings {
             min_score: None,
             neighbour_window: 1,
             figure_limit: 3,
+            figures_in_ranking: true,
             expansion_enabled: false,
             expansion_paraphrases: 3,
             hybrid_bm25_enabled: true,
@@ -449,6 +453,7 @@ impl Engine {
             rerank_max_k: self.settings.rerank_max_k,
             neighbour_window: self.settings.neighbour_window,
             figure_limit: self.settings.figure_limit,
+            figures_in_ranking: self.settings.figures_in_ranking,
             expansion_enabled: self.settings.expansion_enabled,
             expansion_paraphrases: self.settings.expansion_paraphrases,
             hybrid_bm25_enabled: self.settings.hybrid_bm25_enabled,
