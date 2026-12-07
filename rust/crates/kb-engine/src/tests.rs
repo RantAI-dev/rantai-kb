@@ -696,6 +696,90 @@ mod pipeline_tests {
     }
 
     #[tokio::test]
+    async fn figures_out_of_ranking_still_return_figures_when_no_text_hits_exist() {
+        let (doc_store, chunk_store, embedder, reranker) = setup();
+        let scope = make_fake_scope(
+            TenantId::new_unchecked("t1"),
+            vec![DocumentId::new_unchecked("d1")],
+        );
+        let mut fig = make_fake_hit("fig_only", "d1", "Title", "[Gambar] Diagram sel", 0, 0.92);
+        fig.chunk.chunk_type = ChunkType::Figure;
+        chunk_store.vector_hits.write().unwrap().push(fig);
+        let opts = RetrievalOptions {
+            max_chunks: 4,
+            figure_limit: 2,
+            figures_in_ranking: false,
+            ..Default::default()
+        };
+        let outcome = execute_pipeline(
+            &(doc_store as Arc<_>),
+            &(chunk_store as Arc<_>),
+            &(embedder as Arc<_>),
+            &(reranker as Arc<_>),
+            &noop_expander(),
+            &scope,
+            "diagram sel",
+            &opts,
+            &SystemClock,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = outcome
+            .chunks
+            .iter()
+            .map(|h| h.chunk.id.0.as_str())
+            .collect();
+        assert_eq!(ids, vec!["fig_only"]);
+    }
+
+    #[tokio::test]
+    async fn figures_out_of_ranking_keep_ranked_figures_when_figure_arm_fails() {
+        let (doc_store, chunk_store, embedder, reranker) = setup();
+        let scope = make_fake_scope(
+            TenantId::new_unchecked("t1"),
+            vec![DocumentId::new_unchecked("d1")],
+        );
+        let mut fig = make_fake_hit("fig_ranked", "d1", "Title", "[Gambar] Termometer", 1, 0.95);
+        fig.chunk.chunk_type = ChunkType::Figure;
+        chunk_store.vector_hits.write().unwrap().push(fig);
+        chunk_store.vector_hits.write().unwrap().push(make_fake_hit(
+            "c1",
+            "d1",
+            "Title",
+            "Suhu adalah ...",
+            0,
+            0.9,
+        ));
+        chunk_store.fail_figures.store(true, Ordering::SeqCst);
+        let opts = RetrievalOptions {
+            max_chunks: 1,
+            figure_limit: 1,
+            figures_in_ranking: false,
+            ..Default::default()
+        };
+        let outcome = execute_pipeline(
+            &(doc_store as Arc<_>),
+            &(chunk_store as Arc<_>),
+            &(embedder as Arc<_>),
+            &(reranker as Arc<_>),
+            &noop_expander(),
+            &scope,
+            "apa itu suhu",
+            &opts,
+            &SystemClock,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = outcome
+            .chunks
+            .iter()
+            .map(|h| h.chunk.id.0.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c1", "fig_ranked"]);
+        assert!(outcome.degrades.contains(&RetrievalDegrade::FiguresPartial));
+    }
+
+    #[tokio::test]
     async fn retrieval_applies_figure_gate_veto() {
         let (doc_store, chunk_store, embedder, reranker) = setup();
         let scope = make_fake_scope(

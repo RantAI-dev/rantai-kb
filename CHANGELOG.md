@@ -4,6 +4,12 @@
 
 ### Added
 
+- **`KB_FIGURES_IN_RANKING` keeps figure chunks out of the ranked list when set to `false` (default `true`).**
+  On figure-heavy corpora where every illustration is described, figure descriptions can displace
+  text passages from top-k before rerank. With the flag off, figure chunks leave the text ranking
+  pool before rerank and are attached in step 8 (query-ranked figures first, then the figure arm's
+  pick, up to `KB_FIGURE_MAX_PER_ANSWER`), even when no text hit survives or the figure arm
+  degrades.
 - **`kb-server reindex --documents <file>`** rebuilds only the documents listed in the file (one
   id per line; blank lines and `#` comments skipped), so a large corpus can be rebuilt in batches
   and each batch checked before the next is queued. An id that is not a live document (of the
