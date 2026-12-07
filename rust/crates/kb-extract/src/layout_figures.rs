@@ -25,7 +25,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures::stream::{self, StreamExt};
-use kb_ports::{ExtractedFigure, LayoutBox, LayoutDetector, LayoutFigureReport, SeatRelease};
+use kb_ports::{
+    ExtractedFigure, LayoutBox, LayoutDetector, LayoutFigureReport, PageLayout, PortError,
+    SeatRelease,
+};
 use pdfium_render::prelude::*;
 
 use crate::ExtractError;
@@ -50,6 +53,38 @@ const WINDOW: usize = 8;
 /// Pages in flight at the detector. The sidecar serves one page at a time
 /// under a lock; two keeps it busy while the next page is uploaded.
 const DETECT_CONCURRENCY: usize = 2;
+
+/// Tries per page before it is reported as failed. A busy sidecar refuses
+/// connections or times out for a moment; one lost page then means a figure
+/// that never reaches the index until the whole document is redone.
+const DETECT_ATTEMPTS: u32 = 3;
+
+/// Wait before the second try; doubled for each later one.
+const DETECT_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Detect one page, retrying a backend that is unavailable. A bad argument or
+/// a malformed answer is not retried: asking again gives the same answer.
+async fn detect_with_retry(
+    detector: &dyn LayoutDetector,
+    bytes: &[u8],
+    mime: &str,
+    attempts: u32,
+    base_delay: std::time::Duration,
+) -> Result<PageLayout, PortError> {
+    let mut delay = base_delay;
+    let mut attempt = 1;
+    loop {
+        match detector.detect(bytes, mime).await {
+            Err(PortError::Unavailable(message)) if attempt < attempts => {
+                tracing::debug!(attempt, error = %message, "layout detector unavailable, retrying");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
 
 /// Region labels that are figures.
 const FIGURE_LABELS: &[&str] = &["image", "chart"];
@@ -170,7 +205,15 @@ impl LayoutFigurePass {
                         if image.bytes.is_empty() {
                             return (image.page, image.bytes, None);
                         }
-                        match detector.detect(&image.bytes, &image.mime).await {
+                        match detect_with_retry(
+                            detector.as_ref(),
+                            &image.bytes,
+                            &image.mime,
+                            DETECT_ATTEMPTS,
+                            DETECT_RETRY_BASE,
+                        )
+                        .await
+                        {
                             Ok(layout) => {
                                 let regions = figure_regions(&layout.regions);
                                 (image.page, image.bytes, Some(regions))
@@ -592,5 +635,62 @@ mod tests {
             clean_caption(&"x".repeat(1000)).unwrap().chars().count(),
             300
         );
+    }
+
+    /// Fails with `error` for the first `failures` calls, then answers.
+    struct Flaky {
+        failures: u32,
+        calls: std::sync::atomic::AtomicU32,
+        error: fn() -> PortError,
+    }
+
+    #[async_trait::async_trait]
+    impl LayoutDetector for Flaky {
+        async fn detect(&self, _: &[u8], _: &str) -> Result<PageLayout, PortError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < self.failures {
+                Err((self.error)())
+            } else {
+                Ok(PageLayout { regions: vec![] })
+            }
+        }
+    }
+
+    fn flaky(failures: u32, error: fn() -> PortError) -> Flaky {
+        Flaky {
+            failures,
+            calls: Default::default(),
+            error,
+        }
+    }
+
+    fn calls(f: &Flaky) -> u32 {
+        f.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    const NO_WAIT: std::time::Duration = std::time::Duration::ZERO;
+
+    #[tokio::test]
+    async fn a_refused_page_is_retried_and_then_detected() {
+        let f = flaky(2, || PortError::Unavailable("connection refused".into()));
+        let out = detect_with_retry(&f, b"png", "image/png", 3, NO_WAIT).await;
+        assert!(out.is_ok());
+        assert_eq!(calls(&f), 3);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_keeps_failing_gives_up_after_the_last_attempt() {
+        let f = flaky(10, || PortError::Unavailable("connection refused".into()));
+        let out = detect_with_retry(&f, b"png", "image/png", 3, NO_WAIT).await;
+        assert!(matches!(out, Err(PortError::Unavailable(_))));
+        assert_eq!(calls(&f), 3);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_answer_is_not_retried() {
+        let f = flaky(10, || PortError::Malformed("not json".into()));
+        let out = detect_with_retry(&f, b"png", "image/png", 3, NO_WAIT).await;
+        assert!(matches!(out, Err(PortError::Malformed(_))));
+        assert_eq!(calls(&f), 1);
     }
 }
