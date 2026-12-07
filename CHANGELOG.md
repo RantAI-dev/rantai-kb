@@ -29,6 +29,20 @@
 
 ### Fixed
 
+- **Outlines from the table of contents (`method: "contents"`), and OCR noise kept out of headings.**
+  On full-page OCR text, the heading fallback previously took numbered list items, answer options,
+  instruction lines and running headers for chapters, while missing markdown-marked headings like
+  `## BAB 2`. Outline extraction now reads a document's own table of contents when present — for
+  both chaptered books (`Bab N` / `Chapter N`, `A.` sections, `1.` subsections) and numbered
+  reports/manuals (`1. Title`, `1.1 Sub`) — mapping printed page numbers onto PDF pages by the
+  offset the body lines agree on. Unnamed TOC detection ignores markdown tables, multi-column
+  numeric tables and non-monotonic columns so financial statements and statistical tables are not
+  misclassified as TOC pages. The heading fallback strips markdown marks, skips list items,
+  running headers/footers and question/instruction lines, consolidates running-header chapters,
+  and falls back from noisy PDF bookmarks (while keeping legitimate statistical/report bookmarks
+  whose `Tabel`/`Table`/`Figure` entries are distributed alongside real chapters). Bookmarks
+  still come first. Re-ingest (`kb-server reindex`) to rebuild outlines and contextual headers;
+  OCR and image readings come from the cache.
 - **Table headers that differ only in case no longer fail the whole document.** Header names
   were made unique case-sensitively, but they become DuckDB columns, whose identifiers are
   case-insensitive: an OCR'd physics table with `U` (energy) and `u` (velocity) failed ingest
@@ -145,20 +159,6 @@ and [`docs/rust-cutover.md` §13](docs/rust-cutover.md) for the 0.8 → 1.0 upgr
 
 ### Fixed
 
-- **Schoolbook outlines from the table of contents, and OCR noise kept out of the headings.**
-  On full-page OCR text (Xiaomi-OCR-0), the heading fallback took every numbered list item,
-  answer option, instruction line and running header for a chapter: three BSE textbooks got 604,
-  1,004 and hundreds of level-1 nodes, and the real `## BAB 2` headings were missed because of
-  their markdown marks. The outline now comes from the book's own contents page when it has one
-  (`method: "contents"`): `Bab N` chapters, `A.` sections and `1.` subsections with their printed
-  page numbers, mapped onto PDF pages by the offset that the most entries agree on (each entry
-  looked up among the body's lines). Measured on the same three books: 7, 6 and 4 chapters with
-  their sections, 5 of 6 spot-checked pages exact and the sixth one page off. The heading fallback
-  strips markdown marks, skips list items (a line next to another line with the same marker),
-  running headers and footers (lines on three or more pages once digits are removed) and
-  instruction or question lines, and in a book with two or more chapter headings no longer makes
-  `N. Title` lines chapters. Bookmarks still come first. Re-ingest (`kb-server reindex`) to
-  rebuild outlines and contextual headers; OCR and image readings come from the cache.
 - **Faster scope SQL (SEC-2d).** The visibility query no longer uses `LEFT JOIN … DISTINCT`;
   the knowledge-base limit is an `EXISTS` semi-join, so `LIMIT` can stop early. Same rows, and
   every Postgres contract passes. On 100k documents (EXPLAIN ANALYZE) the tenant-wide query

@@ -588,14 +588,35 @@ fn split_page_number(line: &str) -> (String, Option<Option<u32>>) {
     (trimmed.to_string(), None)
 }
 
-/// The entries of a book's table of contents, in order: chapters (`Bab 1
-/// Vektor`, level 1), lettered sections (`A. Konsep Vektor`, level 2) and
-/// numbered subsections (`1. Lambang dan Notasi`, level 3). Front matter with
-/// roman page numbers and unnumbered extras (`Intisari`, `Refleksi`) are left
-/// out. A chapter line without a page number takes the page of the entry
-/// after it, which is where its first section starts.
+/// The structural role of one line read from a table of contents, before
+/// deciding whether the document uses chapter words (`Bab 1`, `Chapter 1`) or
+/// numbered top-level sections (`1. Introduction`, `2. Methods`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentsKind {
+    Chapter,
+    Subtema,
+    Lettered,
+    TopNumbered,
+    Dotted(u32),
+}
+
+struct RawContentsEntry {
+    title: String,
+    kind: ContentsKind,
+    printed: Option<u32>,
+}
+
+/// The entries of a document's table of contents, in order.
+///
+/// Works for both chaptered books (`Bab 1 Vektor` / `Chapter 1` at level 1,
+/// `A. Konsep` / `Subtema 1` at level 2, `1. Sub` / `1.1 Sub` at level 3) and
+/// numbered reports, manuals or papers (`1. Introduction` at level 1,
+/// `1.1 Scope` at level 2, `1.1.1 Detail` at level 3). Front matter with roman
+/// page numbers and unnumbered extras are left out. A chapter line without a
+/// page number takes the page of the entry after it, where its first section
+/// starts.
 fn contents_entries(pages: &[String]) -> Vec<ContentsEntry> {
-    let mut entries: Vec<ContentsEntry> = Vec::new();
+    let mut raw_entries: Vec<RawContentsEntry> = Vec::new();
     for text in pages.iter().filter(|text| is_toc_page(text)) {
         for raw in text.lines() {
             let line = plain_line(raw);
@@ -607,31 +628,75 @@ fn contents_entries(pages: &[String]) -> Vec<ContentsEntry> {
                 continue;
             }
             let printed = number.flatten();
-            let level = if chapter_parts(&body).is_some() {
-                1
+            let kind = if chapter_parts(&body).is_some() {
+                ContentsKind::Chapter
             } else if printed.is_none() {
                 continue;
+            } else if subtema_parts(&body).is_some() {
+                ContentsKind::Subtema
             } else if lettered_body(&body).is_some() {
-                2
-            } else if top_numbered_body(&body).is_some() || dotted_number(&body).is_some() {
-                3
+                ContentsKind::Lettered
+            } else if let Some(num) = dotted_number(&body) {
+                let depth = u32::try_from(num.split('.').count()).unwrap_or(2).max(2);
+                ContentsKind::Dotted(depth)
+            } else if top_numbered_body(&body).is_some() {
+                ContentsKind::TopNumbered
             } else {
                 continue;
             };
-            entries.push(ContentsEntry {
+            raw_entries.push(RawContentsEntry {
                 title: clean_title(&body),
-                level,
+                kind,
                 printed,
             });
         }
     }
-    for index in (0..entries.len()).rev() {
-        if entries[index].printed.is_none() {
-            entries[index].printed = entries.get(index + 1).and_then(|next| next.printed);
+    for index in (0..raw_entries.len()).rev() {
+        if raw_entries[index].printed.is_none() {
+            raw_entries[index].printed = raw_entries.get(index + 1).and_then(|next| next.printed);
         }
     }
-    entries.retain(|entry| entry.printed.is_some());
-    entries
+    raw_entries.retain(|entry| entry.printed.is_some());
+
+    let chaptered = raw_entries
+        .iter()
+        .filter(|e| matches!(e.kind, ContentsKind::Chapter))
+        .count()
+        >= 2;
+    let has_top_numbered = raw_entries
+        .iter()
+        .any(|e| matches!(e.kind, ContentsKind::TopNumbered));
+
+    raw_entries
+        .into_iter()
+        .map(|entry| {
+            let level = if chaptered {
+                match entry.kind {
+                    ContentsKind::Chapter => 1,
+                    ContentsKind::Subtema | ContentsKind::Lettered => 2,
+                    ContentsKind::TopNumbered | ContentsKind::Dotted(_) => 3,
+                }
+            } else {
+                match entry.kind {
+                    ContentsKind::Chapter | ContentsKind::TopNumbered => 1,
+                    ContentsKind::Dotted(depth) => depth,
+                    ContentsKind::Lettered => {
+                        if has_top_numbered {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                    ContentsKind::Subtema => 2,
+                }
+            };
+            ContentsEntry {
+                title: entry.title,
+                level,
+                printed: entry.printed,
+            }
+        })
+        .collect()
 }
 
 /// The difference between a PDF page index and the page number printed on
@@ -1013,6 +1078,11 @@ fn dedupe_key(title: &str) -> String {
 /// page as the chapter's first page. Indonesian contents pages say
 /// "Daftar Isi", English ones "Contents"; either name is enough when the
 /// page also carries contents-shaped lines.
+///
+/// An unnamed page must also show TOC structure — either dot/ellipsis leaders
+/// or mostly non-decreasing trailing page numbers — so numeric tables
+/// (financial statements, statistical yearbooks) in the middle of a report are
+/// not mistaken for a table of contents.
 fn is_toc_page(text: &str) -> bool {
     let lines: Vec<&str> = text
         .lines()
@@ -1021,10 +1091,14 @@ fn is_toc_page(text: &str) -> bool {
     if lines.is_empty() {
         return false;
     }
-    let toc_lines = lines
+    let toc_matches: Vec<(u32, bool)> = lines
         .iter()
-        .filter(|line| has_trailing_page_number(line))
-        .count();
+        .filter_map(|line| trailing_page_number(line))
+        .collect();
+    let toc_lines = toc_matches.len();
+    if toc_lines < 3 {
+        return false;
+    }
     let top = lines
         .iter()
         .take(4)
@@ -1032,28 +1106,74 @@ fn is_toc_page(text: &str) -> bool {
         .collect::<Vec<_>>()
         .join(" ");
     let named = top.contains("contents") || top.contains("daftar isi");
-    toc_lines >= 3 && (named || toc_lines * 2 >= lines.len())
+    if named {
+        return true;
+    }
+    if toc_lines * 2 < lines.len() {
+        return false;
+    }
+    let dot_leaders = toc_matches
+        .iter()
+        .filter(|&&(_, has_dots)| has_dots)
+        .count();
+    dot_leaders >= 3 || mostly_non_decreasing(&toc_matches)
 }
 
-fn has_trailing_page_number(line: &str) -> bool {
-    let trimmed = line.trim_end();
-    let digits: String = trimmed
+/// True when the extracted trailing page numbers are mostly non-decreasing
+/// (real TOCs list pages in ascending order, whereas financial or statistical
+/// table columns bounce up and down) and span more than one distinct page.
+fn mostly_non_decreasing(nums: &[(u32, bool)]) -> bool {
+    if nums.len() < 3 {
+        return false;
+    }
+    let distinct: HashSet<u32> = nums.iter().map(|&(n, _)| n).collect();
+    if distinct.len() < 2 {
+        return false;
+    }
+    let pairs = nums.len() - 1;
+    let in_order = nums.windows(2).filter(|w| w[1].0 >= w[0].0).count();
+    in_order * 10 >= pairs * 7
+}
+
+/// Parse a contents-shaped trailing page number from a line, returning
+/// `(page_number, has_dot_leader)`.
+///
+/// Rejects markdown table rows (`| ... |`) and multi-column numeric rows
+/// (e.g. `"Total Assets 2994 3102"` or `"Aceh 12.4 56.8 92"`) unless an
+/// explicit dot leader separates the title from the page number.
+fn trailing_page_number(line: &str) -> Option<(u32, bool)> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('|') || trimmed.ends_with('|') {
+        return None;
+    }
+    let digits_len = trimmed
         .chars()
         .rev()
         .take_while(char::is_ascii_digit)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    if digits.is_empty() || digits.len() > 4 {
-        return false;
+        .count();
+    if digits_len == 0 || digits_len > 4 {
+        return None;
     }
-    let raw = &trimmed[..trimmed.len() - digits.len()];
+    let (raw, digits) = trimmed.split_at(trimmed.len() - digits_len);
+    let page: u32 = digits.parse().ok()?;
     let before = raw.trim_end();
-    // Dot leaders, or a whitespace gap, as a contents line is printed either
-    // way: `pdftotext -layout` pads with dots or spaces, and a schoolbook's
-    // own text layer often just puts one space before the number.
-    before.ends_with("...") || raw.ends_with(' ')
+    let dot_leader = before.ends_with("...") || before.ends_with('…');
+    if !dot_leader && !raw.ends_with(' ') && !raw.ends_with('\t') {
+        return None;
+    }
+    let body = before.trim_end_matches(['.', '…', ' ', '\t']);
+    if body.is_empty() || !body.chars().any(char::is_alphabetic) {
+        return None;
+    }
+    if !dot_leader {
+        let last_token = body.split_whitespace().last().unwrap_or("");
+        let numeric_prev = last_token.chars().any(|c| c.is_ascii_digit())
+            && !last_token.chars().any(char::is_alphabetic);
+        if numeric_prev && chapter_parts(body).is_none() && subtema_parts(body).is_none() {
+            return None;
+        }
+    }
+    Some((page, dot_leader))
 }
 
 /// Fill in end pages: the page before the next node at the same or a higher
@@ -1121,22 +1241,27 @@ pub fn extract_outline(pdfium: &Pdfium, pdf_bytes: &[u8], pages: &[String]) -> O
     }
 }
 
-/// The outline read from the page texts: the book's contents page, or its
-/// headings when they find more chapters than the contents page lists (a
-/// contents page whose first entries have no number, or that OCR broke, gives
-/// only the chapters after the break).
+/// The outline read from the page texts: the document's contents page, or its
+/// headings when they find more top-level sections than the contents page lists
+/// (a contents page whose first entries have no number, or that OCR broke,
+/// gives only the chapters after the break).
 #[must_use]
 pub fn text_outline(pages: &[String]) -> (OutlineMethod, Vec<OutlineNode>) {
     let contents = contents_nodes(pages);
     let headings = heading_nodes(pages);
-    let chapters = |nodes: &[OutlineNode]| {
-        nodes
+    let top_level_count = |nodes: &[OutlineNode]| {
+        let chapter_count = nodes
             .iter()
             .filter(|node| node.level == 1 && kb_core::tree::is_chapter_node(&node.title))
-            .count()
+            .count();
+        if chapter_count > 0 {
+            chapter_count
+        } else {
+            nodes.iter().filter(|node| node.level == 1).count()
+        }
     };
     let listed = contents.iter().filter(|node| node.level == 1).count();
-    if !contents.is_empty() && listed >= chapters(&headings) {
+    if !contents.is_empty() && listed >= top_level_count(&headings) {
         return (OutlineMethod::Contents, contents);
     }
     if headings.is_empty() {
@@ -1171,10 +1296,16 @@ fn name_bare_chapters(headings: Vec<OutlineNode>, contents: &[OutlineNode]) -> V
         .collect()
 }
 
-/// False for bookmarks that are not the book's outline. Some PDF exports
+/// False for bookmarks that are not the document's outline. Some PDF exports
 /// bookmark every page under its running header ("Bab 1 - Proses Bisnis" ten
-/// times over), or point every figure and table caption at the first page;
-/// the contents page or the headings are then the better outline.
+/// times over), or dump figure and table captions onto page one with no real
+/// section structure; the contents page or the headings are then the better
+/// outline.
+///
+/// Statistical yearbooks and technical reports legitimately include `Tabel` /
+/// `Table` / `Figure` bookmarks alongside their chapters, distributed across
+/// distinct pages: those are kept as long as the PDF also has real top-level
+/// sections and the caption bookmarks are not piled onto a few pages.
 #[must_use]
 pub fn bookmarks_usable(nodes: &[OutlineNode]) -> bool {
     if nodes.is_empty() {
@@ -1187,19 +1318,28 @@ pub fn bookmarks_usable(nodes: &[OutlineNode]) -> bool {
         .collect::<HashSet<_>>()
         .len();
     let on_first_page = nodes.iter().filter(|node| node.start_page == 0).count();
-    let captions = nodes
+    let is_caption = |node: &OutlineNode| {
+        let lower = node.title.trim_start().to_lowercase();
+        ["gambar ", "tabel ", "figure ", "table "]
+            .iter()
+            .any(|word| lower.starts_with(word))
+    };
+    let captions = nodes.iter().filter(|node| is_caption(node)).count();
+    let caption_pages: HashSet<u32> = nodes
         .iter()
-        .filter(|node| {
-            let lower = node.title.trim_start().to_lowercase();
-            ["gambar ", "tabel ", "figure ", "table "]
-                .iter()
-                .any(|word| lower.starts_with(word))
-        })
+        .filter(|node| is_caption(node))
+        .map(|node| node.start_page)
+        .collect();
+    let real_top_level = nodes
+        .iter()
+        .filter(|node| node.level == 1 && !is_caption(node))
         .count();
-    // Repeats, captions or a dump on page one: a few are an export's quirks,
-    // a quarter of the bookmarks is not an outline.
+    // Repeats, a dump on page one, or unstructured caption noise: a few are an
+    // export's quirks, a quarter of the bookmarks is not an outline.
     let noisy = |n: usize| n * 4 > total;
-    !(noisy(total - distinct) || noisy(captions) || (total > 3 && noisy(on_first_page)))
+    let noisy_captions =
+        noisy(captions) && (real_top_level < 2 || caption_pages.len() * 2 < captions);
+    !(noisy(total - distinct) || noisy_captions || (total > 3 && noisy(on_first_page)))
 }
 
 #[cfg(test)]
@@ -1929,5 +2069,175 @@ mod bench {
         assert_eq!(roman_value("abc"), None);
         assert_eq!(chapter_number("BAB IV Ajaran"), Some(("bab", 4)));
         assert_eq!(chapter_number("Unit 2 | Social Media"), Some(("unit", 2)));
+    }
+
+    #[test]
+    fn statistical_report_bookmarks_with_tables_are_kept() {
+        let node = |title: &str, level: u32, page: u32| OutlineNode {
+            title: title.to_string(),
+            level,
+            start_page: page,
+            end_page: page,
+        };
+        // A BPS-style yearbook: real chapters at level 1 plus many Tabel
+        // bookmarks spread across distinct pages.
+        let bps = vec![
+            node("1. Geografi dan Iklim", 1, 10),
+            node("Tabel 1.1 Luas Daerah", 2, 12),
+            node("Tabel 1.2 Tinggi Wilayah", 2, 15),
+            node("2. Pemerintahan", 1, 30),
+            node("Tabel 2.1 Jumlah Kecamatan", 2, 32),
+            node("Tabel 2.2 Pegawai Negeri", 2, 38),
+            node("3. Penduduk", 1, 60),
+            node("Tabel 3.1 Kepadatan Penduduk", 2, 63),
+            node("Tabel 3.2 Laju Pertumbuhan", 2, 68),
+        ];
+        assert!(bookmarks_usable(&bps));
+
+        // Broken export: captions piled onto the same pages even with chapters.
+        let piled = vec![
+            node("Bab 1 Pendahuluan", 1, 4),
+            node("Bab 2 Isi", 1, 20),
+            node("Gambar 1.1", 2, 5),
+            node("Gambar 1.2", 2, 5),
+            node("Gambar 1.3", 2, 5),
+            node("Gambar 1.4", 2, 5),
+        ];
+        assert!(!bookmarks_usable(&piled));
+
+        // Broken export: only captions, no real top-level sections.
+        let caption_only = vec![
+            node("Figure 1 Architecture", 1, 2),
+            node("Figure 2 Latency", 1, 5),
+            node("Table 1 Summary", 1, 8),
+            node("Table 2 Ablation", 1, 11),
+        ];
+        assert!(!bookmarks_usable(&caption_only));
+    }
+
+    #[test]
+    fn financial_and_statistical_tables_are_not_mistaken_for_toc_pages() {
+        // Multi-column financial statement & non-monotonic numeric table must
+        // never be classified as TOC pages and skipped by heading extraction.
+        let pages = vec![
+            "1. Financial Position\n\
+             Cash and cash equivalents 2994 3102\n\
+             Short-term investments 3522 2810\n\
+             Accounts receivable 1341 1905\n\
+             Inventories 728 650\n\
+             Other current assets 3283 2940"
+                .to_string(),
+            "2. Regional Breakdown\n\
+             Aceh 412\n\
+             Sumatera Utara 1890\n\
+             Sumatera Barat 530\n\
+             Riau 910\n\
+             Jambi 215"
+                .to_string(),
+            "3. Markdown Table\n\
+             | Province | 2023 | 2024 |\n\
+             | --- | --- | --- |\n\
+             | Aceh | 10 | 12 |\n\
+             | Bali | 20 | 25 |\n\
+             | Papua | 30 | 31 |"
+                .to_string(),
+        ];
+        for page in &pages {
+            assert!(
+                !is_toc_page(page),
+                "table page misclassified as TOC:\n{page}"
+            );
+        }
+        let nodes = heading_nodes(&pages);
+        let titles: Vec<&str> = nodes.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "1. Financial Position",
+                "2. Regional Breakdown",
+                "3. Markdown Table"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_numbered_report_outline_comes_from_its_contents_page() {
+        // A technical report / SOP without Bab/Chapter words: numbered top-level
+        // sections and dotted subsections in its Contents page.
+        let mut pages: Vec<String> = vec![String::new(); 2];
+        pages[1] = "Table of Contents\n\
+                    Executive Summary ... ii\n\
+                    1. Introduction ... 1\n\
+                    1.1 Scope ... 2\n\
+                    2. Architecture ... 4\n\
+                    2.1 Storage Engine ... 5\n\
+                    3. Deployment ... 7"
+            .to_string();
+        for printed in 1..=7 {
+            let body = match printed {
+                1 => "1. Introduction\nOverview of the platform.",
+                2 => "1.1 Scope\nWhat this document covers.",
+                4 => "2. Architecture\nSystem components.",
+                5 => "2.1 Storage Engine\nHow chunks are stored.",
+                7 => "3. Deployment\nProduction rollout.",
+                _ => "Details.",
+            };
+            pages.push(body.to_string());
+        }
+        let (method, nodes) = text_outline(&pages);
+        assert_eq!(method, OutlineMethod::Contents);
+        let got: Vec<(&str, u32, u32)> = nodes
+            .iter()
+            .map(|n| (n.title.as_str(), n.level, n.start_page))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("1. Introduction", 1, 2),
+                ("1.1 Scope", 2, 3),
+                ("2. Architecture", 1, 5),
+                ("2.1 Storage Engine", 2, 6),
+                ("3. Deployment", 1, 8),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_indonesian_regulation_extracts_bab_chapters_cleanly() {
+        let pages = vec![
+            "UNDANG-UNDANG REPUBLIK INDONESIA\n\
+             BAB I\n\
+             KETENTUAN UMUM\n\
+             Pasal 1\n\
+             Dalam Undang-Undang ini yang dimaksud dengan:\n\
+             1. Sistem adalah perangkat unsur yang teratur.\n\
+             2. Data adalah catatan atas kumpulan fakta."
+                .to_string(),
+            "BAB II\n\
+             RUANG LINGKUP\n\
+             Pasal 2\n\
+             Ketentuan ini berlaku bagi seluruh penyelenggara."
+                .to_string(),
+            "BAB III\n\
+             KETENTUAN PENUTUP\n\
+             Pasal 3\n\
+             Undang-Undang ini mulai berlaku pada tanggal diundangkan."
+                .to_string(),
+        ];
+        let (method, nodes) = text_outline(&pages);
+        assert_eq!(method, OutlineMethod::Headings);
+        let got: Vec<(&str, u32, u32)> = nodes
+            .iter()
+            .filter(|n| n.level == 1)
+            .map(|n| (n.title.as_str(), n.level, n.start_page))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("BAB I KETENTUAN UMUM", 1, 0),
+                ("BAB II RUANG LINGKUP", 1, 1),
+                ("BAB III KETENTUAN PENUTUP", 1, 2),
+            ]
+        );
     }
 }
