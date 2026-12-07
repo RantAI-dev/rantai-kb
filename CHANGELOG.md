@@ -29,6 +29,20 @@
 
 ### Fixed
 
+- **Outlines from the table of contents (`method: "contents"`), and OCR noise kept out of headings.**
+  On full-page OCR text, the heading fallback previously took numbered list items, answer options,
+  instruction lines and running headers for chapters, while missing markdown-marked headings like
+  `## BAB 2`. Outline extraction now reads a document's own table of contents when present — for
+  both chaptered books (`Bab N` / `Chapter N`, `A.` sections, `1.` subsections) and numbered
+  reports/manuals (`1. Title`, `1.1 Sub`) — mapping printed page numbers onto PDF pages by the
+  offset the body lines agree on. Unnamed TOC detection ignores markdown tables, multi-column
+  numeric tables and non-monotonic columns so financial statements and statistical tables are not
+  misclassified as TOC pages. The heading fallback strips markdown marks, skips list items,
+  running headers/footers and question/instruction lines, consolidates running-header chapters,
+  and falls back from noisy PDF bookmarks (while keeping legitimate statistical/report bookmarks
+  whose `Tabel`/`Table`/`Figure` entries are distributed alongside real chapters). Bookmarks
+  still come first. Re-ingest (`kb-server reindex`) to rebuild outlines and contextual headers;
+  OCR and image readings come from the cache.
 - **Table headers that differ only in case no longer fail the whole document.** Header names
   were made unique case-sensitively, but they become DuckDB columns, whose identifiers are
   case-insensitive: an OCR'd physics table with `U` (energy) and `u` (velocity) failed ingest
