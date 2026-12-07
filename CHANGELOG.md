@@ -4,6 +4,11 @@
 
 ### Added
 
+- **`kb-server reindex --documents <file>`** rebuilds only the documents listed in the file (one
+  id per line; blank lines and `#` comments skipped), so a large corpus can be rebuilt in batches
+  and each batch checked before the next is queued. An id that is not a live document (of the
+  `--tenant`, when given) is a usage error naming up to five of them, so a typo never silently
+  skips a document. Without the flag nothing changes.
 - **Contextual chunk headers (`RET-8`).** Every chunk now carries
   `contextualPrefix`: `<document title> > <chapter> > <section>`, built at ingest from the
   document's outline and the page the chunk sits on, capped at ~160 characters. The header is
@@ -21,6 +26,22 @@
   `chapters`: `title`, `number`, 0-based start `page`), from the outline ingest stores. Omitted
   (not `null`) when the document has no outline — including everything ingested before this
   release; re-ingest gives a document one.
+
+### Fixed
+
+- **Table headers that differ only in case no longer fail the whole document.** Header names
+  were made unique case-sensitively, but they become DuckDB columns, whose identifiers are
+  case-insensitive: an OCR'd physics table with `U` (energy) and `u` (velocity) failed ingest
+  with `Column with name "u" already exists!`. Names are now unique ignoring case; the printed
+  case is kept and only the later name gets a ` (2)` suffix. Tables without such a collision are
+  unchanged.
+- **`KB_OCR_CONCURRENCY` is now the number of image pages in flight.** `route_image_items`
+  grouped a document's pages into runs of `concurrency` and read the runs in order, so the pages
+  in flight per document were `ceil(pages / concurrency)`: raising the setting lowered the
+  parallelism (three textbooks at 128 sent 7 pages at once). Pages now stream one request each
+  with `concurrency` in flight. Measured on one GB10 (Xiaomi-OCR-0 on vLLM, 3 textbooks, every
+  page OCR'd): 33 min → 18.8 min end to end. A new contract case fails on the old router
+  (peak 2, want 4).
 
 ## 1.0.2 — 2026-11-25
 
