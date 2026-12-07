@@ -391,6 +391,15 @@ def load_model():
     print(f"layout model ready on {MODEL.device}", flush=True)
 
 
+def _free_cuda_cache() -> None:
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001 - never fail a page over cache hygiene
+        pass
+
+
 def detect_regions(image: Image.Image) -> list[dict]:
     """The page's regions, in reading order, with boxes normalised to 0–1000."""
     import torch
@@ -493,6 +502,10 @@ class Handler(BaseHTTPRequestHandler):
             image = page_image(body)
             with MODEL_LOCK:
                 regions = detect_regions(image)
+                # The caching allocator keeps a block for every page size it has
+                # seen; on a unified-memory GB10 that grew the process to 14 GB
+                # in 7 hours of ingest.
+                _free_cuda_cache()
             self._send(200, {"regions": regions})
         except (BadRequest, json.JSONDecodeError, ValueError, OSError) as err:
             self._send(400, {"error": {"message": str(err)}})
@@ -504,12 +517,20 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{self.address_string()} {fmt % args}", flush=True)
 
 
+class Server(ThreadingHTTPServer):
+    # The default listen backlog is 5. kb-server sends several pages per
+    # document from several documents at once, so connections past the fifth
+    # were refused and those pages were recorded as failed layout pages.
+    request_queue_size = 256
+    daemon_threads = True
+
+
 def main() -> None:
     load_model()
     host = os.environ.get("LAYOUT_HOST", "0.0.0.0")
     port = int(os.environ.get("LAYOUT_PORT", "8193"))
     print(f"PP-DocLayoutV3 on {host}:{port}", flush=True)
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    Server((host, port), Handler).serve_forever()
 
 
 if __name__ == "__main__":
