@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-07
 
 ### Added
 
@@ -49,6 +49,13 @@
   whose `Tabel`/`Table`/`Figure` entries are distributed alongside real chapters). Bookmarks
   still come first. Re-ingest (`kb-server reindex`) to rebuild outlines and contextual headers;
   OCR and image readings come from the cache.
+- **Layout sidecar backlog, CUDA memory hygiene, and page-level retries (`#83`, `#84`).** The
+  `ocr-layout` HTTP server now sets `request_queue_size = 256` and `daemon_threads = True` (up
+  from Python's default backlog of 5 that refused connections under concurrent multi-document
+  ingest) and calls `torch.cuda.empty_cache()` after each page so unified-memory GPU RSS stays
+  flat instead of growing to 14 GB. On the extractor side, `kb-extract` (`layout_figures.rs`)
+  retries transient `PortError::Unavailable` failures up to 3 attempts with exponential backoff
+  (500 ms, 1 s) instead of immediately recording a busy page in `failedPages`.
 - **Table headers that differ only in case no longer fail the whole document.** Header names
   were made unique case-sensitively, but they become DuckDB columns, whose identifiers are
   case-insensitive: an OCR'd physics table with `U` (energy) and `u` (velocity) failed ingest
