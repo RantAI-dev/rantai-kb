@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Added
+
+- **`kb-server reindex --documents <file>`** rebuilds only the documents listed in the file (one
+  id per line; blank lines and `#` comments skipped), so a large corpus can be rebuilt in batches
+  and each batch checked before the next is queued. An id that is not a live document (of the
+  `--tenant`, when given) is a usage error naming up to five of them, so a typo never silently
+  skips a document. Without the flag nothing changes.
+- **Contextual chunk headers (`RET-8`).** Every chunk now carries
+  `contextualPrefix`: `<document title> > <chapter> > <section>`, built at ingest from the
+  document's outline and the page the chunk sits on, capped at ~160 characters. The header is
+  prepended to the text the embedder sees, to the BM25 sparse text and to the reranker input; it is
+  never folded into the chunk's `content`, so the passage a search returns stays verbatim. Heading
+  detection learned the schoolbook vocabulary in both languages — `BAB <roman|digit>`, `Bab`,
+  `Chapter`, `Unit`, `Pelajaran`, `Tema`, `Subtema`, lettered `A.` sections — and skips
+  `Daftar Isi`/`Contents` pages, so a chapter's outline page is where it starts, never the contents
+  page that lists it. Measured motive: production kb6 had 0 of 1,148 (Bahasa Inggris) and 0 of
+  1,205 (IPA) chunks with a prefix, and a book that repeats one activity template on every page
+  ranked its gold page 9–22. Off with `KB_CONTEXTUAL_HEADERS=false`, which restores the previous
+  embed/BM25/rerank text byte for byte. Documents must be re-ingested (or
+  `kb-server reindex`-ed) to get headers.
+- **`GET /v1/documents/:id/structure` lists the document's detected chapters** (additive
+  `chapters`: `title`, `number`, 0-based start `page`), from the outline ingest stores. Omitted
+  (not `null`) when the document has no outline — including everything ingested before this
+  release; re-ingest gives a document one.
+
 ### Fixed
 
 - **Table headers that differ only in case no longer fail the whole document.** Header names
@@ -10,6 +35,13 @@
   with `Column with name "u" already exists!`. Names are now unique ignoring case; the printed
   case is kept and only the later name gets a ` (2)` suffix. Tables without such a collision are
   unchanged.
+- **`KB_OCR_CONCURRENCY` is now the number of image pages in flight.** `route_image_items`
+  grouped a document's pages into runs of `concurrency` and read the runs in order, so the pages
+  in flight per document were `ceil(pages / concurrency)`: raising the setting lowered the
+  parallelism (three textbooks at 128 sent 7 pages at once). Pages now stream one request each
+  with `concurrency` in flight. Measured on one GB10 (Xiaomi-OCR-0 on vLLM, 3 textbooks, every
+  page OCR'd): 33 min → 18.8 min end to end. A new contract case fails on the old router
+  (peak 2, want 4).
 
 ## 1.0.2 — 2026-11-25
 
