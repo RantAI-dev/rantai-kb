@@ -74,6 +74,12 @@ pub struct RetrievalOptions {
     pub max_per_document: u32,
     pub neighbour_window: u32,
     pub figure_limit: u32,
+    /// Whether figure chunks compete with text in the ranked list
+    /// (`KB_FIGURES_IN_RANKING`, default on). Off, they leave the candidates
+    /// before the rerank and reach an answer only through the figure arm
+    /// (step 8, up to `figure_limit`), so a picture's description never takes
+    /// a top slot from the passage that answers the question.
+    pub figures_in_ranking: bool,
     /// Whether to ask the expander for paraphrases.
     pub expansion_enabled: bool,
     /// Paraphrases kept besides the original query.
@@ -161,6 +167,7 @@ impl Default for RetrievalOptions {
             max_per_document: 0,
             neighbour_window: 0,
             figure_limit: 0,
+            figures_in_ranking: true,
             expansion_enabled: false,
             expansion_paraphrases: 3,
             hybrid_bm25_enabled: true,
@@ -1443,6 +1450,26 @@ async fn execute_pipeline_with_plan(
     enrich_titles_cached(doc_store, scope.tenant(), &mut hits, &mut meta_cache).await;
     timings.enrich_ms = enrich_sw.elapsed_ms();
 
+    // 4d. Figures out of the ranking (`KB_FIGURES_IN_RANKING=false`). On a
+    // textbook corpus whose every figure is described, the descriptions took
+    // top-5 slots from the answering passage: the gold page fell from 51.7% to
+    // 47.6% in the top 5 on a 290-question set. Dropping them here (before the
+    // rerank, so its budget goes to text) and attaching figures in step 8 gave
+    // 50.3%, level with the text-only index.
+    //
+    // The figures taken out keep their fused order, the query's own ranking of
+    // them, and step 8 attaches the best of them first: dropping them outright
+    // left only the figure arm's document-level pick, which on eight visual
+    // questions returned the figure the question described 0 times out of 8.
+    let mut ranked_figures: Vec<SearchHit> = Vec::new();
+    if !opts.figures_in_ranking {
+        let (figures, text): (Vec<SearchHit>, Vec<SearchHit>) = hits
+            .into_iter()
+            .partition(|hit| hit.chunk.chunk_type == kb_ports::ChunkType::Figure);
+        hits = text;
+        ranked_figures = figures;
+    }
+
     // 5. Optional rerank, whenever there are at least two candidates to order.
     //
     // Bun (and this engine before 2026-10-23) reranked only when the pool held
@@ -1964,73 +1991,96 @@ async fn execute_pipeline_with_plan(
 
     // 8. Figures (when figure_limit > 0)
     let figures_sw = Stopwatch::start(clock);
-    if plan.figure && opts.figure_limit > 0 && !reranked_hits.is_empty() {
-        let mut retrieved_doc_ids: Vec<DocumentId> = Vec::new();
-        let mut seen_docs: HashSet<DocumentId> = HashSet::new();
-        for c in &reranked_hits {
-            if seen_docs.insert(c.chunk.document_id.clone()) {
-                retrieved_doc_ids.push(c.chunk.document_id.clone());
+    if opts.figure_limit > 0
+        && ((plan.figure && !reranked_hits.is_empty())
+            || (!opts.figures_in_ranking && !ranked_figures.is_empty()))
+    {
+        let mut arm_figures: Vec<SearchHit> = Vec::new();
+        if plan.figure && !reranked_hits.is_empty() {
+            let mut retrieved_doc_ids: Vec<DocumentId> = Vec::new();
+            let mut seen_docs: HashSet<DocumentId> = HashSet::new();
+            for c in &reranked_hits {
+                if seen_docs.insert(c.chunk.document_id.clone()) {
+                    retrieved_doc_ids.push(c.chunk.document_id.clone());
+                }
+            }
+
+            let anchored_chunks: Vec<(DocumentId, u32)> = reranked_hits
+                .iter()
+                .filter_map(|c| {
+                    c.chunk
+                        .metadata
+                        .chunk_index
+                        .map(|idx| (c.chunk.document_id.clone(), idx))
+                })
+                .collect();
+
+            let retrieved_text: String = reranked_hits
+                .iter()
+                .map(|c| c.chunk.content.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            match index.figures(scope, &retrieved_doc_ids).await {
+                Ok(fig_candidates) => {
+                    let selected = select_figures(
+                        fig_candidates,
+                        query,
+                        &retrieved_text,
+                        &anchored_chunks,
+                        opts.figure_limit,
+                    );
+                    arm_figures = selected
+                        .into_iter()
+                        .map(|c| candidate_to_hit_from(c, ProvenanceArm::Figure))
+                        .collect();
+                }
+                Err(_) => {
+                    degrades.push(RetrievalDegrade::FiguresPartial);
+                }
             }
         }
-
-        let anchored_chunks: Vec<(DocumentId, u32)> = reranked_hits
-            .iter()
-            .filter_map(|c| {
-                c.chunk
-                    .metadata
-                    .chunk_index
-                    .map(|idx| (c.chunk.document_id.clone(), idx))
-            })
-            .collect();
-
-        let retrieved_text: String = reranked_hits
-            .iter()
-            .map(|c| c.chunk.content.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        match index.figures(scope, &retrieved_doc_ids).await {
-            Ok(fig_candidates) => {
-                let selected = select_figures(
-                    fig_candidates,
-                    query,
-                    &retrieved_text,
-                    &anchored_chunks,
-                    opts.figure_limit,
-                );
-                let mut figures: Vec<SearchHit> = selected
-                    .into_iter()
-                    .map(|c| candidate_to_hit_from(c, ProvenanceArm::Figure))
+        let mut figures = if !opts.figures_in_ranking {
+            // The query's best figures first, then the figure arm's pick,
+            // without duplicates, up to the per-answer limit. Kept even when
+            // no text hit survived or `index.figures` failed, so a figure-only
+            // query never collapses to an empty answer.
+            let limit = usize::try_from(opts.figure_limit).unwrap_or(usize::MAX);
+            let mut seen: HashSet<ChunkId> = HashSet::new();
+            let mut combined: Vec<SearchHit> = std::mem::take(&mut ranked_figures)
+                .into_iter()
+                .chain(arm_figures)
+                .filter(|f| seen.insert(f.chunk.id.clone()))
+                .collect();
+            scope_verify_dropped += retain_verified(&mut combined, &verified);
+            combined.truncate(limit);
+            combined
+        } else {
+            scope_verify_dropped += retain_verified(&mut arm_figures, &verified);
+            arm_figures
+        };
+        if !figures.is_empty() {
+            if let Some(gate) = &opts.figure_gate {
+                let gate_candidates: Vec<FigureGateCandidate> = figures
+                    .iter()
+                    .map(|f| FigureGateCandidate {
+                        id: f.chunk.id.0.clone(),
+                        asset_key: f.chunk.metadata.asset_key.clone().unwrap_or_default(),
+                        caption: f.chunk.content.clone(),
+                    })
                     .collect();
-                scope_verify_dropped += retain_verified(&mut figures, &verified);
-                if let Some(gate) = &opts.figure_gate {
-                    if !figures.is_empty() {
-                        let gate_candidates: Vec<FigureGateCandidate> = figures
-                            .iter()
-                            .map(|f| FigureGateCandidate {
-                                id: f.chunk.id.0.clone(),
-                                asset_key: f.chunk.metadata.asset_key.clone().unwrap_or_default(),
-                                caption: f.chunk.content.clone(),
-                            })
-                            .collect();
-                        match gate.gate_figures(query, &gate_candidates).await {
-                            Ok(kept_ids) => {
-                                let kept_set: HashSet<String> = kept_ids.into_iter().collect();
-                                figures.retain(|f| kept_set.contains(&f.chunk.id.0));
-                            }
-                            Err(e) => {
-                                tracing::warn!("figure gate failed (non-fatal): {e}");
-                            }
-                        }
+                match gate.gate_figures(query, &gate_candidates).await {
+                    Ok(kept_ids) => {
+                        let kept_set: HashSet<String> = kept_ids.into_iter().collect();
+                        figures.retain(|f| kept_set.contains(&f.chunk.id.0));
+                    }
+                    Err(e) => {
+                        tracing::warn!("figure gate failed (non-fatal): {e}");
                     }
                 }
-                enrich_titles_cached(doc_store, scope.tenant(), &mut figures, &mut meta_cache)
-                    .await;
-                reranked_hits.extend(figures);
             }
-            Err(_) => {
-                degrades.push(RetrievalDegrade::FiguresPartial);
-            }
+            enrich_titles_cached(doc_store, scope.tenant(), &mut figures, &mut meta_cache).await;
+            reranked_hits.extend(figures);
         }
     }
     timings.figures_ms = figures_sw.elapsed_ms();

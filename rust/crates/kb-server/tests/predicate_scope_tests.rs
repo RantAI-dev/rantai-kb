@@ -35,6 +35,7 @@ fn engine_settings() -> EngineSettings {
         max_chunks: 10,
         neighbour_window: 1,
         figure_limit: 1,
+        figures_in_ranking: true,
         hybrid_bm25_enabled: true,
         ..EngineSettings::default()
     }

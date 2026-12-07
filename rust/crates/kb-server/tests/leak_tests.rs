@@ -70,6 +70,7 @@ fn engine_settings() -> EngineSettings {
         // Both weave and figures on, so those arms have something to return.
         neighbour_window: 1,
         figure_limit: 3,
+        figures_in_ranking: true,
         expansion_enabled: false,
         expansion_paraphrases: 3,
         hybrid_bm25_enabled: true,
